@@ -14,6 +14,12 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <vector>
+
+// Link the standard Windows multimedia library
+#pragma comment(lib, "Ole32.lib")
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "shell32.lib")
@@ -37,7 +43,7 @@ constexpr UINT  ID_TRAY_EXIT = 1001;
 // ---------------------------------------------------------------------
 // Pet State Configuration
 // ---------------------------------------------------------------------
-enum class PetState { Idle, Walk, Drag, Happy, Fall, Dizzy, Hyper, Scared };
+enum class PetState { Idle, Walk, Drag, Happy, Fall, Dizzy, Hyper, Scared, Dance };
 
 struct Pet
 {
@@ -52,6 +58,15 @@ struct Pet
     float legPhase = 0.0f;
     float animTimer = 0.0f;      // Multi-purpose animation loop timer
 };
+
+struct BeatTracker {
+    float volumeHistory[45] = { 0 }; // Stores volume of the last 20 frames
+    int historyIndex = 0;
+    float beatTimer = 0.0f;
+	int cooldownFrames = 0;
+    bool isMusicPlaying = false;
+};
+BeatTracker g_musicDetector;
 
 static Pet           g_pet;
 static HWND          g_hwnd = nullptr;
@@ -68,6 +83,74 @@ static float         g_hypeMeter = 0.0f;
 // ---------------------------------------------------------------------
 // Input Hooks & Randomizer Helpers
 // ---------------------------------------------------------------------
+bool IsMusicBeatPlaying(float dt)
+{
+    static IAudioMeterInformation* meterInfo = nullptr;
+
+    if (!meterInfo) {
+        CoInitialize(NULL);
+        IMMDeviceEnumerator* deviceEnumerator = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_INPROC_SERVER, __uuidof(IMMDeviceEnumerator), (LPVOID*)&deviceEnumerator))) {
+            IMMDevice* defaultDevice = NULL;
+            if (SUCCEEDED(deviceEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &defaultDevice))) {
+                defaultDevice->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, NULL, (LPVOID*)&meterInfo);
+                defaultDevice->Release();
+            }
+            deviceEnumerator->Release();
+        }
+    }
+
+    if (!meterInfo) return false;
+
+    // 1. Handle Cooldown Tick
+    if (g_musicDetector.cooldownFrames > 0) {
+        g_musicDetector.cooldownFrames--;
+    }
+
+    // 2. Sample current peak speaker volume
+    float currentVolume = 0.0f;
+    meterInfo->GetPeakValue(&currentVolume);
+
+    // Save sample to history
+    g_musicDetector.volumeHistory[g_musicDetector.historyIndex] = currentVolume;
+    g_musicDetector.historyIndex = (g_musicDetector.historyIndex + 1) % 45;
+
+    // 3. Analyze local window limits (Dynamic Range)
+    float localMax = 0.0f;
+    float localMin = 1.0f;
+    for (int i = 0; i < 45; i++) {
+        if (g_musicDetector.volumeHistory[i] > localMax) localMax = g_musicDetector.volumeHistory[i];
+        if (g_musicDetector.volumeHistory[i] < localMin) localMin = g_musicDetector.volumeHistory[i];
+    }
+
+    float volumeRange = localMax - localMin;
+
+    // Gate check: If the system is practically silent, don't trigger false positives
+    if (localMax < 0.02f || volumeRange < 0.02f) {
+        return false;
+    }
+
+    // 4. Calculate Adaptive Threshold
+    // The current volume must cross into the top 15% of the local dynamic window range
+    float adaptiveThreshold = localMin + (volumeRange * 0.85f);
+
+    // 5. Rhythmic Edge Verification
+    // Trigger a beat only if:
+    // - Cooldown is finished
+    // - We crossed the adaptive threshold
+    // - Current volume is actively a local peak (within 4% of the max window)
+    if (g_musicDetector.cooldownFrames == 0 &&
+        currentVolume > adaptiveThreshold &&
+        currentVolume >= localMax * 0.96f)
+    {
+        // Set a 230ms cooldown (approx 7 frames at 33ms loop intervals).
+        // This stops back-to-back frame triggers but cleanly allows tempos up to ~260 BPM.
+        g_musicDetector.cooldownFrames = 7;
+        return true;
+    }
+
+    return false;
+}
 float RandRange(float lo, float hi)
 {
     return lo + (hi - lo) * (static_cast<float>(rand()) / static_cast<float>(RAND_MAX));
@@ -101,8 +184,24 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 // ---------------------------------------------------------------------
 void UpdatePet(float dt)
 {
+    // Create a static modifier that handles instantaneous physical recoil
+    static float g_dancePulse = 0.0f;
+
     // Slowly decay typing hype down over time
     g_hypeMeter = std::max(0.0f, g_hypeMeter - dt * 25.0f);
+
+    bool hittingBeat = IsMusicBeatPlaying(dt);
+
+    if (hittingBeat) {
+        // Switch to Dance instead of Hyper!
+        g_pet.state = PetState::Dance;
+        g_pet.stateTimer = 1.2f; // Keep dancing for 1.2 seconds after the last beat drops
+        g_dancePulse = 1.0f;     // Instant energetic recoil peak for the bass drop!
+    }
+
+    // Slowly decay typing hype down over time
+    g_hypeMeter = std::max(0.0f, g_hypeMeter - dt * 25.0f);
+
 
     // Natural eye blink updates
     if (g_pet.state != PetState::Dizzy && g_pet.state != PetState::Scared && g_pet.state != PetState::Happy)
@@ -168,6 +267,33 @@ void UpdatePet(float dt)
         }
         break;
     }
+
+    case PetState::Dance:
+        g_pet.stateTimer -= dt;
+        g_pet.animTimer += dt * 10.0f; // Ambient swaying tempo
+        g_pet.legPhase += dt * 24.0f;  // Rapid foot tap cadence
+
+        // Linear decay of the sharp beat pulse jump
+        g_dancePulse = std::max(0.0f, g_dancePulse - dt * 4.5f);
+
+        // --- THE DANCE FORMULA ---
+        // 1. Continuous rhythmic squish-sway (std::abs(std::sin))
+        // 2. A massive elastic upward hop directly multiplied by g_dancePulse when bass hits!
+        g_pet.y = static_cast<float>(g_workArea.bottom - PET_SIZE)
+            - (std::abs(std::sin(g_pet.animTimer)) * 6.0f)
+            - (g_dancePulse * 22.0f);
+
+        // Side-to-side groovy step shifting
+        g_pet.x += std::sin(g_pet.animTimer) * 2.0f;
+        g_pet.x = std::clamp(g_pet.x, static_cast<float>(g_workArea.left), static_cast<float>(g_workArea.right - PET_SIZE));
+
+        if (g_pet.stateTimer <= 0.0f)
+        {
+            g_pet.y = static_cast<float>(g_workArea.bottom - PET_SIZE);
+            g_pet.state = PetState::Idle;
+            g_pet.stateTimer = RandRange(1.0f, 2.0f);
+        }
+        break;
 
     case PetState::Drag:
         // Calculate release speeds while being actively swung around by cursor
@@ -236,6 +362,8 @@ void UpdatePet(float dt)
         g_pet.y = static_cast<float>(g_workArea.bottom - PET_SIZE) - std::abs(std::sin(g_pet.animTimer) * 12.0f);
         g_pet.x += RandRange(-3.0f, 3.0f); // Jittery excitement shifts
         g_pet.x = std::clamp(g_pet.x, static_cast<float>(g_workArea.left), static_cast<float>(g_workArea.right - PET_SIZE));
+        g_pet.y = static_cast<float>(g_workArea.bottom - PET_SIZE) - std::abs(std::sin(g_pet.animTimer) * 12.0f);
+        g_pet.x += RandRange(-3.0f, 3.0f);
 
         if (g_hypeMeter < 15.0f) // Cool down once typing falls off
         {
@@ -306,6 +434,7 @@ void RenderPet()
         if (g_pet.state == PetState::Hyper) bodyColor = Color(255, 255, 150, 0);   // Neon Gold
         if (g_pet.state == PetState::Scared) bodyColor = Color(255, 210, 230, 240); // Shivering Pale Blue
         if (g_pet.state == PetState::Dizzy) bodyColor = Color(255, 190, 215, 160);  // Unwell Green Tint
+        if (g_pet.state == PetState::Dance) bodyColor = Color(255, 230, 70, 210);
 
         SolidBrush bodyBrush(bodyColor);
         SolidBrush shadowBrush(Color(40, 0, 0, 0));
@@ -368,6 +497,12 @@ void RenderPet()
                 float shakeY = RandRange(-1.0f, 1.0f);
                 g.FillEllipse(&blackBrush, eyeX - 1.5f + shakeX, eyeY - 1.5f + shakeY, 3.0f, 3.0f);
             }
+            else if (g_pet.state == PetState::Dance)
+            {
+                // Sweet musical closed-eye joy arcs
+                Pen dancePen(Color(255, 60, 45, 35), 2.5f);
+                g.DrawArc(&dancePen, eyeX - 6.0f, eyeY - 2.0f, 12.0f, 10.0f, 200.0f, 140.0f);
+            }
             else
             {
                 // Interactive Tracking Mode: target vector relative calculation
@@ -401,6 +536,8 @@ void RenderPet()
             g.DrawEllipse(&mouthPen, cx - 3.0f, eyeY + 7.0f, 6.0f, 5.0f);   // Tiny panicked "o"
         else if (g_pet.state == PetState::Dizzy)
             g.DrawLine(&mouthPen, cx - 6.0f, eyeY + 8.0f, cx + 6.0f, eyeY + 8.0f); // Flat dazed look
+        else if (g_pet.state == PetState::Dance)
+            g.DrawArc(&mouthPen, cx - 6.0f, eyeY + 5.0f, 12.0f, 8.0f, 0.0f, 180.0f); // Cheerful rhythm smile
         else
             g.DrawArc(&mouthPen, cx - 5.0f, eyeY + 8.0f, 10.0f, 6.0f, 0.0f, 180.0f);
     }
