@@ -14,3 +14,19 @@ obj/
 
 *.user
 *.suo
+
+ files
+.vs/
+*.slnx.sqlite
+*.DocumentLayout.json
+*.vsidx
+
+[Dd]ebug/
+[Rr]elease/
+x64/
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.log
+*.exe

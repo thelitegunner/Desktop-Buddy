@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Desktopbuddy/Desktopbuddy.vcxproj" />
+  <Project Path="Desktopbuddy/Desktopbuddy.vcxproj" Id="07b6938e-b723-47f5-a531-849393189895" />
 </Solution>
